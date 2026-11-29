@@ -100,6 +100,88 @@ app.get("/api/inventory", async (req, res) => {
   }
 });
 
+const photoUploads = new Set();
+
+app.post(
+  "/api/inventory/:recordId/photo",
+  requireAuth,
+  express.raw({ type: "image/jpeg", limit: "4mb" }),
+  async (req, res) => {
+    const { recordId } = req.params;
+    const photo = req.body;
+    if (!/^rec[a-zA-Z0-9]{14}$/.test(recordId)) {
+      return res.status(400).json({ message: "Invalid card ID." });
+    }
+    if (!Buffer.isBuffer(photo) || photo.length < 5 ||
+        photo[0] !== 0xff || photo[1] !== 0xd8 || photo[2] !== 0xff ||
+        photo.readUInt16BE(photo.length - 2) !== 0xffd9) {
+      return res.status(415).json({ message: "Choose a JPEG photo." });
+    }
+    if (photoUploads.has(recordId)) {
+      return res.status(409).json({ message: "A photo is already uploading for this card." });
+    }
+
+    photoUploads.add(recordId);
+    try {
+      const children = await fetchAllAirtableRecords(CHILDREN_TABLE);
+      const activeChild = children.some(({ fields }) =>
+        fields["Child ID"] === req.user.childId && fields.Status === "Active"
+      );
+      if (!activeChild) {
+        return res.status(403).json({ message: "An active account is required." });
+      }
+
+      const baseId = process.env.AIRTABLE_BASE_ID;
+      const table = encodeURIComponent(process.env.AIRTABLE_TABLE_ID);
+      const headers = { Authorization: `Bearer ${process.env.AIRTABLE_TOKEN}` };
+      const recordResponse = await fetch(
+        `${AIRTABLE_API_ROOT}/${baseId}/${table}/${recordId}`,
+        { headers, signal: AbortSignal.timeout(15000) }
+      );
+      if (recordResponse.status === 404) {
+        return res.status(404).json({ message: "Card not found." });
+      }
+      if (!recordResponse.ok) throw new Error("Card lookup failed");
+
+      const { fields } = await recordResponse.json();
+      if (fields.Type !== "Card") {
+        return res.status(404).json({ message: "Card not found." });
+      }
+      if (fields.Attachment?.length) {
+        return res.json({ attachments: fields.Attachment });
+      }
+
+      const attachmentField = "fldjajNLDCubkvSfD";
+      const uploadResponse = await fetch(
+        `https://content.airtable.com/v0/${baseId}/${recordId}/${attachmentField}/uploadAttachment`,
+        {
+          method: "POST",
+          headers: { ...headers, "Content-Type": "application/json" },
+          body: JSON.stringify({
+            contentType: "image/jpeg",
+            file: photo.toString("base64"),
+            filename: `book-bug-${recordId}.jpg`,
+          }),
+          signal: AbortSignal.timeout(25000),
+        }
+      );
+      if (!uploadResponse.ok) {
+        console.error("Airtable card photo upload failed", uploadResponse.status);
+        throw new Error("Upload failed");
+      }
+
+      const result = await uploadResponse.json();
+      const attachments = result.fields?.[attachmentField];
+      if (!attachments?.[0]?.url) throw new Error("Missing attachment");
+      return res.json({ attachments });
+    } catch {
+      return res.status(502).json({ message: "Could not save the photo. Please try again." });
+    } finally {
+      photoUploads.delete(recordId);
+    }
+  }
+);
+
 app.get("/api/children", async (req, res) => {
   try {
     const records =
