@@ -666,10 +666,6 @@ app.get(
           (record) =>
             record.fields.Type === "Card"
         )
-        .filter(
-          (record) =>
-            record.fields.Attachment?.length > 0
-        )
         .map((record) => {
           const collectionRecord =
             collectionByBookBugId.get(
